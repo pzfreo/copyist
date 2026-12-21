@@ -1837,6 +1837,9 @@ fn even(gap: f64) -> f64 {
     (0.1 * gap).max(0.35)
 }
 
+/// Long level lines at one height: the height and each piece's ends.
+type Row = (f64, Vec<(f64, f64)>);
+
 /// Whether five rows of long lines start and end together, as a staff's lines do: the lines
 /// drawn after held syllables under a voice's staff, one a verse and evenly set, are long too,
 /// but each ends where its syllable does (and with the staff's top line under them made five).
@@ -1915,7 +1918,7 @@ impl Page {
     }
 
     fn staves_and_tablatures(&self) -> (Vec<Staff>, Vec<(f64, f64)>) {
-        let mut rows: Vec<(f64, Vec<(f64, f64)>)> = Vec::new();
+        let mut rows: Vec<Row> = Vec::new();
         let mut long: Vec<&HLine> = self
             .hlines
             .iter()
@@ -1934,49 +1937,40 @@ impl Page {
         // one (an incipit, the source's clef and first notes before the first system) has its
         // lines at heights of their own, between the staff's, and with them in the rows no five
         // are evenly spaced. Then the rest as they come (a short last system), but none that
-        // stands at the height of a staff already found: that is the short staff beside it
+        // stands at the height of a staff already found: that is the short staff beside it.
+        // And of the long rows, those drawn in one long piece before those in short ones: a
+        // driver that fills a tie as a pile of level slices leaves rows of them, a tie to a bar,
+        // right across the page, on and between the lines of the staff the ties stand on
         let extent = |xs: &[(f64, f64)]| {
             xs.iter().map(|x| x.1).fold(f64::MIN, f64::max)
                 - xs.iter().map(|x| x.0).fold(f64::MAX, f64::min)
         };
+        let piece = |xs: &[(f64, f64)]| xs.iter().map(|x| x.1 - x.0).fold(0.0, f64::max);
         let longest = rows.iter().map(|r| extent(&r.1)).fold(0.0, f64::max);
-        let (long_rows, short_rows): (Vec<_>, Vec<_>) = rows
-            .into_iter()
-            .partition(|r| extent(&r.1) >= 0.5 * longest);
-        let (mut out, mut tabs) = self.staves_of_rows(&long_rows);
-        let mut left_over = Vec::new();
-        let mut used = vec![false; long_rows.len()];
-        // (the long rows no staff took go on with the short ones)
-        for (k, r) in long_rows.iter().enumerate() {
-            used[k] = out.iter().any(|st| st.lines.contains(&r.0))
-                || tabs.iter().any(|t| t.0 <= r.0 && r.0 <= t.1);
+        let (mut out, mut tabs): (Vec<Staff>, Vec<(f64, f64)>) = (Vec::new(), Vec::new());
+        let whole = |r: &Row| piece(&r.1) >= 0.5 * longest;
+        let long = |r: &Row| extent(&r.1) >= 0.5 * longest;
+        let any = |_: &Row| true;
+        let passes: [&dyn Fn(&Row) -> bool; 3] = [&whole, &long, &any];
+        for pass in passes {
+            // (the rows no staff took yet)
+            let these: Vec<_> = (rows.iter())
+                .filter(|r| pass(r))
+                .filter(|r| {
+                    !out.iter().any(|st| st.lines.contains(&r.0))
+                        && !tabs.iter().any(|t| t.0 <= r.0 && r.0 <= t.1)
+                })
+                .cloned()
+                .collect();
+            let (more, more_tabs) = self.staves_of_rows(&these);
+            let found: Vec<(f64, f64)> = (out.iter())
+                .map(|o| (o.top(), o.bottom()))
+                .chain(tabs.iter().copied())
+                .collect();
+            let beside = |top: f64, bottom: f64| found.iter().any(|o| top <= o.1 && o.0 <= bottom);
+            out.extend(more.into_iter().filter(|st| !beside(st.top(), st.bottom())));
+            tabs.extend(more_tabs.into_iter().filter(|t| !beside(t.0, t.1)));
         }
-        left_over.extend(
-            long_rows
-                .iter()
-                .zip(&used)
-                .filter(|(_, u)| !**u)
-                .map(|(r, _)| r.clone()),
-        );
-        left_over.extend(short_rows);
-        left_over.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let (more, more_tabs) = self.staves_of_rows(&left_over);
-        let beside = |top: f64, bottom: f64| {
-            out.iter()
-                .map(|o: &Staff| (o.top(), o.bottom()))
-                .chain(tabs.iter().cloned())
-                .any(|o| top <= o.1 && o.0 <= bottom)
-        };
-        let more: Vec<Staff> = more
-            .into_iter()
-            .filter(|st| !beside(st.top(), st.bottom()))
-            .collect();
-        let more_tabs: Vec<(f64, f64)> = more_tabs
-            .into_iter()
-            .filter(|t| !beside(t.0, t.1))
-            .collect();
-        out.extend(more);
-        tabs.extend(more_tabs);
         out.sort_by(|a, b| a.top().total_cmp(&b.top()));
         tabs.sort_by(|a, b| a.0.total_cmp(&b.0));
         (out, tabs)
@@ -2089,6 +2083,29 @@ mod tests {
             ..Page::default()
         };
         assert_eq!(pg.staves().len(), 1);
+    }
+
+    #[test]
+    fn a_tie_s_slices_on_a_staff_do_not_hide_it() {
+        // a staff's lines, and a tie in each of three bars filled as level slices: against the
+        // bottom line, and between two others
+        let line = |x0: f64, x1: f64, y: f64| HLine { x0, x1, y, w: 0.24 };
+        let mut hlines: Vec<HLine> = [354.8, 358.16, 361.52, 365.12, 368.48]
+            .iter()
+            .map(|&y| line(74.7, 576.0, y))
+            .collect();
+        for x in [131.8, 285.4, 440.0] {
+            hlines.push(line(x, x + 50.0, 368.24));
+            hlines.push(line(x + 2.0, x + 48.0, 363.3));
+        }
+        let pg = Page {
+            width: 612.0,
+            hlines,
+            ..Page::default()
+        };
+        let staves = pg.staves();
+        assert_eq!(staves.len(), 1);
+        assert_eq!((staves[0].top(), staves[0].bottom()), (354.8, 368.5));
     }
 
     #[test]
