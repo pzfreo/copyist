@@ -291,7 +291,7 @@ pub fn read_pages(bytes: &[u8]) -> Result<Vec<Page>, String> {
     }
     // what each font is, from all the pages
     let fonts = font_roles(out.iter().map(|(d, _)| d));
-    small_music_glyphs(out.iter_mut().map(|(d, _)| d).collect(), &fonts);
+    small_clefs(out.iter_mut().map(|(d, _)| d).collect(), &fonts);
     let mut pages: Vec<Page> = out
         .into_iter()
         .map(|(mut dev, w)| {
@@ -630,32 +630,34 @@ fn font_roles<'d>(devs: impl Iterator<Item = &'d Collect> + Clone) -> Fonts {
     out
 }
 
-/// The music font's glyphs at another size, given that font. A Type 1 font has no key but its
-/// size (`TYPE1`), so a small clef, where the clef changes, or a small note is among the letters
-/// set at that size, whose font is no music font. It has the code and the outline of a glyph the
-/// music font sets often, and oftener than they are met among the letters (a letter set at the
-/// music's size is there once or twice).
-fn small_music_glyphs(devs: Vec<&mut Collect>, fonts: &Fonts) {
-    let main = |k: &u128| {
-        *k >= TYPE1
-            && *k != TYPE3
-            && matches!(fonts.get(k), Some((Role::Main(_), d)) if *d != Decoding::Shape)
+/// The music font's clefs at another size, given that font. A Type 1 font has no key but its
+/// size (`TYPE1`), so a small clef, where the clef changes, is among the letters set at that
+/// size, whose font is no music font. It has the code and the outline of a clef the music font
+/// sets often, and oftener than it is met among the letters. (Clefs only: a title's letters set
+/// at the music's size are there too, and are not the music font's at their other sizes.)
+fn small_clefs(devs: Vec<&mut Collect>, fonts: &Fonts) {
+    let clef = |g: &Drawn| match fonts.get(&g.font) {
+        Some(&(Role::Main(family), d)) if d != Decoding::Shape => {
+            let uni = g.chars.first().map_or(0, |&c| c as u32);
+            d.byte(g.code, uni)
+                .and_then(|b| legacy::main_glyph(family, b, g.high > 0.4))
+                .is_some_and(|s| smufl::clef(s.code).is_some())
+        }
+        _ => false,
     };
+    let other = |g: &Drawn| g.font >= TYPE1 && g.font != TYPE3 && !fonts.contains_key(&g.font);
     let mut seen: BTreeMap<(u32, u64), (usize, usize, u128)> = BTreeMap::new();
     for g in devs.iter().flat_map(|d| &d.drawn).filter(|g| g.sig != 0) {
         let e = seen.entry((g.code, g.sig)).or_default();
-        if main(&g.font) {
+        if g.font >= TYPE1 && g.font != TYPE3 && clef(g) {
             (e.0, e.2) = (e.0 + 1, g.font);
-        } else if g.font >= TYPE1 && !fonts.contains_key(&g.font) {
+        } else if other(g) {
             e.1 += 1;
         }
     }
-    seen.retain(|_, (music, other, _)| *other > 0 && *music >= 3 && music > other);
+    seen.retain(|_, (music, small, _)| *small > 0 && *music >= 3 && music > small);
     for g in devs.into_iter().flat_map(|d| &mut d.drawn) {
-        if g.font < TYPE1 || g.font == TYPE3 || fonts.contains_key(&g.font) {
-            continue;
-        }
-        if let Some(&(.., font)) = seen.get(&(g.code, g.sig)) {
+        if let Some(&(.., font)) = seen.get(&(g.code, g.sig)).filter(|_| other(g)) {
             g.font = font;
         }
     }
@@ -3037,7 +3039,7 @@ mod tests {
     #[test]
     fn a_small_clef_among_the_letters_of_its_size_is_the_music_font_s() {
         // Type 1 fonts, known by size alone: the music's (noteheads, bass clefs at `?`, and a
-        // title's `S` that size), and a smaller size of letters with a small bass clef
+        // title's `o`s that size), and a smaller size of letters with a small bass clef
         let g = |font: u128, code: u8, sig: u64, high: f64| {
             let mut g = drawn(font, code, high);
             (g.chars, g.sig) = (vec![code as char], sig);
@@ -3048,15 +3050,16 @@ mod tests {
             .extend((0..20).map(|_| g(TYPE1 + 55, 0xCF, 11, 0.26)));
         dev.drawn
             .extend((0..4).map(|_| g(TYPE1 + 55, 0x3F, 22, 0.8)));
-        dev.drawn.push(g(TYPE1 + 55, 0x53, 33, 0.7));
+        dev.drawn
+            .extend((0..4).map(|_| g(TYPE1 + 55, 0x6F, 33, 0.4)));
         dev.drawn.push(g(TYPE1 + 41, 0x3F, 22, 0.8));
-        dev.drawn.push(g(TYPE1 + 41, 0x53, 33, 0.7));
+        dev.drawn.push(g(TYPE1 + 41, 0x6F, 33, 0.4));
         // (a text font's own question mark has another outline)
         dev.drawn.push(g(TYPE1 + 41, 0x3F, 44, 0.7));
         let main = (Role::Main(Family::Either), Decoding::Mac);
         let fonts: Fonts = HashMap::from([(TYPE1 + 55, main)]);
-        small_music_glyphs(vec![&mut dev], &fonts);
-        let small: Vec<bool> = (dev.drawn[25..].iter())
+        small_clefs(vec![&mut dev], &fonts);
+        let small: Vec<bool> = (dev.drawn[28..].iter())
             .map(|g| g.font == TYPE1 + 55)
             .collect();
         assert_eq!(small, vec![true, false, false]);
